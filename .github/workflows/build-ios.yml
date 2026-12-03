@@ -2,8 +2,6 @@ name: Build TangiExtract iOS IPA
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
   push:
     branches: [main, fix/inno-companion-data-staging]
     paths:
