@@ -25,7 +25,7 @@ concurrency:
 jobs:
   build:
     name: Test Rust and build unsigned iOS IPA
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Check out source
