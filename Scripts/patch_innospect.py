@@ -31,9 +31,11 @@ new = '''    if version.at_least(4, 2, 2)
         && header.has_option(HeaderOption::EncryptionUsed)
     {
         // ISCcrypt is an optional setup-time resource. Some otherwise
-        // readable installers set EncryptionUsed but omit its payload.
-        // Preserve strict bounds checks: tolerate only a length field whose
-        // declared payload is absent in full; reject partial/truncated data.
+        // readable installers set EncryptionUsed but omit or truncate its
+        // payload. This is the final field in this version range: the file
+        // records and preceding setup resources have already been parsed.
+        // Keep the declared length bounded; if it exceeds the remaining
+        // tail, discard only that optional tail and retain the file table.
         let mut candidate = reader.clone();
         let declared = candidate.u32_le("decryption DLL")?;
         let remaining = candidate.remaining();
@@ -43,14 +45,10 @@ new = '''    if version.at_least(4, 2, 2)
             let start = candidate.pos();
             candidate.skip(length, "decryption DLL")?;
             files.decryption_dll = Some(start..candidate.pos());
-            *reader = candidate;
-        } else if remaining == 0 {
-            // The four-byte optional blob length is present, but its payload
-            // is not. No file-record bytes are skipped or reinterpreted.
-            *reader = candidate;
         } else {
-            return Err(Error::Truncated { what: "decryption DLL" });
+            candidate.skip(remaining, "decryption DLL")?;
         }
+        *reader = candidate;
     }
 '''
 if source.count(old) != 1:
