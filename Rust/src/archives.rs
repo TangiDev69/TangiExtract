@@ -344,6 +344,25 @@ pub unsafe extern "C" fn tangiextract_stream_extract(input: *const c_char, outpu
 /// Convert an Inno destination template into a relative extraction path.
 /// Inno destinations commonly begin with a root constant such as {app};
 /// preserve that root as a named directory instead of writing outside output.
+/// Detect GOG Galaxy's hashed payload layout (tmp/aa/bb/<32-hex-md5>).
+/// Raw chunks are not usable game files; never report them as a successful extraction.
+fn is_gog_galaxy_chunk_path(path: &std::path::Path) -> bool {
+    let parts: Vec<String> = path.components()
+        .filter_map(|part| match part {
+            Component::Normal(value) => Some(value.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if parts.len() < 4 || parts[0] != "tmp" {
+        return false;
+    }
+    let is_hex_pair = |value: &str| value.len() == 2 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let hash = parts.last().map(String::as_str).unwrap_or_default();
+    parts[parts.len() - 3..parts.len() - 1].iter().all(|part| is_hex_pair(part))
+        && hash.len() == 32
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn inno_destination_relative(raw: &str) -> Result<std::path::PathBuf, String> {
     let normalized = raw.replace('\\', "/");
     if normalized.starts_with('/')
@@ -391,6 +410,9 @@ fn extract_inno_opened(
             continue;
         };
         let relative = inno_destination_relative(destination)?;
+        if is_gog_galaxy_chunk_path(&relative) {
+            return Err("GOG Galaxy chunked payload detected. TangiExtract can read the Inno Setup container, but it cannot yet reassemble Galaxy's compressed chunks into the original game files. Raw tmp chunks are not a successful game extraction.".into());
+        }
         let target = output.join(&relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
@@ -609,13 +631,20 @@ pub unsafe extern "C" fn tangiextract_extended_extract(
 
 #[cfg(test)]
 mod inno_path_tests {
-    use super::inno_destination_relative;
+    use super::{inno_destination_relative, is_gog_galaxy_chunk_path};
     use std::path::Path;
 
     #[test]
     fn maps_windows_inno_roots_into_safe_folders() {
         assert_eq!(inno_destination_relative(r"{app}\Data Files\Morrowind.esm").unwrap(), Path::new("app/Data Files/Morrowind.esm"));
         assert_eq!(inno_destination_relative(r"{commonpf}\Game\game.exe").unwrap(), Path::new("commonpf/Game/game.exe"));
+    }
+
+    #[test]
+    fn detects_gog_galaxy_chunk_layout() {
+        assert!(is_gog_galaxy_chunk_path(Path::new("tmp/ab/d7/abd72c0dddc45f2ce6098ce3a286066a")));
+        assert!(!is_gog_galaxy_chunk_path(Path::new("GameData/base/assets.pk3")));
+        assert!(!is_gog_galaxy_chunk_path(Path::new("tmp/not-a-hash/file")));
     }
 
     #[test]
