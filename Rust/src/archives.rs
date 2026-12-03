@@ -1,4 +1,4 @@
-use std::{collections::{HashMap, HashSet}, ffi::{CStr,c_char}, fs::{self,File}, io, io::{Read,Write}, path::{Component,Path,PathBuf}, ptr};
+use std::{collections::{HashMap, HashSet}, ffi::{CStr,c_char}, fs::{self,File}, io, io::{BufReader,Read,Write}, path::{Component,Path,PathBuf}, ptr};
 use md5::{Digest, Md5};
 use zip::ZipArchive;
 const MAX_INPUT:u64=2*1024*1024*1024;
@@ -699,6 +699,48 @@ pub unsafe extern "C" fn tangiextract_extended_extract(
     match extract_extended(Path::new(input.as_ref()), Path::new(output.as_ref())) {
         Ok(()) => 0,
         Err(message) => { write_error(error, cap, &message); 1 }
+    }
+}
+
+
+/// C ABI entry point used by the Swift app for Inno Setup installers.
+/// Return 0 on success, 1 when a valid Inno installer failed during extraction,
+/// and 2 when the input could not be opened or parsed as Inno Setup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tangiextract_inno_extract(
+    input: *const c_char,
+    output: *const c_char,
+    progress: Option<extern "C" fn(u64, u64, *mut std::ffi::c_void)>,
+    context: *mut std::ffi::c_void,
+    error: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    if input.is_null() || output.is_null() {
+        write_error(error, capacity, "Invalid input or output path.");
+        return 2;
+    }
+    let input = unsafe { CStr::from_ptr(input) }.to_string_lossy().into_owned();
+    let output = unsafe { CStr::from_ptr(output) }.to_string_lossy().into_owned();
+    let file = match File::open(&input) {
+        Ok(file) => file,
+        Err(e) => {
+            write_error(error, capacity, &format!("Cannot open installer: {e}"));
+            return 2;
+        }
+    };
+    let mut installer = match inno::Inno::new(BufReader::new(file)) {
+        Ok(installer) => installer,
+        Err(e) => {
+            write_error(error, capacity, &format!("Not a supported Inno Setup installer: {e}"));
+            return 2;
+        }
+    };
+    match extract_inno_opened(&mut installer, Path::new(&input), Path::new(&output), progress, context) {
+        Ok(()) => 0,
+        Err(message) => {
+            write_error(error, capacity, &message);
+            1
+        }
     }
 }
 
