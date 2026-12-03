@@ -164,7 +164,6 @@ enum ExtractionService {
             try coordinatedCopy(from: companion, to: destination, fileManager: fileManager)
         }
     }
-    }
 
     private static func extractLocalFile(at sourceURL: URL, displayName: String, progress: @escaping (Double, String) -> Void) throws -> URL {
         let fileExtension = URL(fileURLWithPath: displayName).pathExtension.lowercased()
