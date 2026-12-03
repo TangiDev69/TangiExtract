@@ -37,6 +37,12 @@ jobs:
           cargo --version
           xcodebuild -version
 
+      - name: Patch optional Inno metadata compatibility
+        run: |
+          set -euo pipefail
+          cargo fetch --manifest-path Rust/Cargo.toml
+          python3 Scripts/patch_innospect.py
+
       - name: Test native extraction crate
         working-directory: Rust
         run: cargo test
@@ -49,9 +55,9 @@ jobs:
           printf 'TANGIEXTRACT_NSIS_FIXTURE_V1\n' > /tmp/tangiextract-nsis-fixture/payload.txt
           cat > /tmp/tangiextract-nsis-fixture/fixture.nsi <<'NSIS'
           OutFile "/tmp/tangiextract-nsis-fixture/fixture.exe"
-          InstallDir "$TEMP\TangiExtractFixture"
+          InstallDir "$TEMP\\TangiExtractFixture"
           Section
-            SetOutPath "$INSTDIR\payload"
+            SetOutPath "$INSTDIR\\payload"
             File /oname=fixture.txt "/tmp/tangiextract-nsis-fixture/payload.txt"
           SectionEnd
           NSIS
