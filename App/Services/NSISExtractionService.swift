@@ -90,37 +90,80 @@ enum ExtractionService {
         }
 
         let fileManager = FileManager.default
-        let stagingDirectory = fileManager.temporaryDirectory
+        let stagingRoot = fileManager.temporaryDirectory
             .appendingPathComponent("TangiExtract", isDirectory: true)
             .appendingPathComponent("ImportedSources", isDirectory: true)
-        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
 
-        let stagedURL = stagingDirectory
-            .appendingPathComponent(UUID().uuidString)
-            .appendingPathExtension(sourceURL.pathExtension)
+        // Keep the installer's original basename and its companion data files
+        // together. Inno Setup disk installers refer to sidecars such as
+        // setup-1.bin relative to the EXE; renaming the EXE to a random UUID
+        // makes otherwise valid multi-file installers appear truncated.
+        let stagingDirectory = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: stagingDirectory) }
+
+        let stagedURL = stagingDirectory.appendingPathComponent(sourceURL.lastPathComponent)
+        try coordinatedCopy(from: sourceURL, to: stagedURL, fileManager: fileManager)
+
+        if sourceURL.pathExtension.lowercased() == "exe" {
+            try stageInnoCompanionFiles(for: sourceURL, into: stagingDirectory, fileManager: fileManager)
+        }
+
+        return try extractLocalFile(at: stagedURL, displayName: sourceURL.lastPathComponent, progress: progress)
+    }
+
+    private static func coordinatedCopy(from source: URL, to destination: URL, fileManager: FileManager) throws {
         var coordinationError: NSError?
         var copyError: Error?
         let coordinator = NSFileCoordinator(filePresenter: nil)
-        coordinator.coordinate(readingItemAt: sourceURL, options: [], error: &coordinationError) { coordinatedURL in
+        coordinator.coordinate(readingItemAt: source, options: [], error: &coordinationError) { coordinatedURL in
             do {
-                try fileManager.copyItem(at: coordinatedURL, to: stagedURL)
+                try fileManager.copyItem(at: coordinatedURL, to: destination)
             } catch {
                 copyError = error
             }
         }
         if let copyError {
-            try? fileManager.removeItem(at: stagedURL)
-            throw ExtractionServiceError.extractionFailed("Could not read the selected file through the Files provider: \(copyError.localizedDescription)")
+            throw ExtractionServiceError.extractionFailed("Could not read \(source.lastPathComponent) through the Files provider: \(copyError.localizedDescription)")
         }
         if let coordinationError {
-            try? fileManager.removeItem(at: stagedURL)
-            throw ExtractionServiceError.extractionFailed("iOS could not coordinate access to this file: \(coordinationError.localizedDescription)")
+            throw ExtractionServiceError.extractionFailed("iOS could not coordinate access to \(source.lastPathComponent): \(coordinationError.localizedDescription)")
         }
-        guard fileManager.fileExists(atPath: stagedURL.path) else {
-            throw ExtractionServiceError.extractionFailed("The selected file was not made available by its Files provider.")
+        guard fileManager.fileExists(atPath: destination.path) else {
+            throw ExtractionServiceError.extractionFailed("\(source.lastPathComponent) was not made available by its Files provider.")
         }
-        defer { try? fileManager.removeItem(at: stagedURL) }
-        return try extractLocalFile(at: stagedURL, displayName: sourceURL.lastPathComponent, progress: progress)
+    }
+
+    /// Stage only .bin files whose names clearly belong to the selected EXE.
+    /// This avoids copying unrelated files from the user's Downloads folder.
+    private static func stageInnoCompanionFiles(for installerURL: URL, into stagingDirectory: URL, fileManager: FileManager) throws {
+        let stem = installerURL.deletingPathExtension().lastPathComponent.lowercased()
+        let parent = installerURL.deletingLastPathComponent()
+        let siblings: [URL]
+        do {
+            siblings = try fileManager.contentsOfDirectory(
+                at: parent,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            // Some document providers grant access to a single file but not
+            // directory enumeration. The main EXE can still be processed.
+            return
+        }
+
+        let companions = siblings.filter { candidate in
+            guard candidate.pathExtension.lowercased() == "bin" else { return false }
+            let name = candidate.deletingPathExtension().lastPathComponent.lowercased()
+            return name == stem || name.hasPrefix(stem + "-") || name.hasPrefix(stem + "_")
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
+        for companion in companions {
+            let destination = stagingDirectory.appendingPathComponent(companion.lastPathComponent)
+            try coordinatedCopy(from: companion, to: destination, fileManager: fileManager)
+        }
+    }
     }
 
     private static func extractLocalFile(at sourceURL: URL, displayName: String, progress: @escaping (Double, String) -> Void) throws -> URL {
