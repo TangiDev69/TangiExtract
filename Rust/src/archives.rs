@@ -43,8 +43,6 @@ pub unsafe extern "C" fn tangiextract_zip_extract(input:*const c_char,output:*co
  use super::*;use std::{io::Write,time::{SystemTime,UNIX_EPOCH}};use zip::{write::SimpleFileOptions,ZipWriter};
  #[test]fn extracts_zip_entry(){let n=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();let root=std::env::temp_dir().join(format!("tangi-zip-{n}"));fs::create_dir_all(&root).unwrap();let input=root.join("sample.zip");let output=root.join("out");{let f=File::create(&input).unwrap();let mut w=ZipWriter::new(f);w.start_file("data/hello.txt",SimpleFileOptions::default()).unwrap();w.write_all(b"hello tangi").unwrap();w.finish().unwrap();}extract_zip(&input,&output).unwrap();assert_eq!(fs::read(output.join("data/hello.txt")).unwrap(),b"hello tangi");fs::remove_dir_all(root).unwrap();}
 }
-use std::io::Read;
-
 fn extract_tar_reader<R: Read>(reader: R, output: &Path) -> Result<(), String> {
     let mut archive = tar::Archive::new(reader);
     fs::create_dir_all(output).map_err(|e| format!("Cannot create output folder: {e}"))?;
@@ -494,16 +492,16 @@ fn extract_inno_opened(
     progress:Option<extern "C" fn(u64,u64,*mut std::ffi::c_void)>,
     context:*mut std::ffi::c_void,
 )->Result<(),String>{
-    let mut files=installer.streaming_files(|entry|{
-        entry.file().destination().is_some_and(|d|inno_destination_relative(d).is_ok())
-    });
-    let total=files.len() as u64;
-    if total==0{return Err("The Inno Setup header contains no extractable file entries.".into());}
     let has_galaxy=installer.file_entries().iter().any(|e|{
         e.destination().is_some_and(|d|inno_destination_relative(d).is_ok_and(|p|is_gog_galaxy_chunk_path(&p)))
     });
     let (groups,part_map)=if has_galaxy{read_gog_metadata(input,installer.file_entries().len())?}
         else{(Vec::new(),HashMap::new())};
+    let mut files=installer.streaming_files(|entry|{
+        entry.file().destination().is_some_and(|d|inno_destination_relative(d).is_ok())
+    });
+    let total=files.len() as u64;
+    if total==0{return Err("The Inno Setup header contains no extractable file entries.".into());}
     fs::create_dir_all(output).map_err(|e|format!("Cannot create output folder: {e}"))?;
     let mut done=0u64; let mut written=0u64;
     let mut active:Option<(usize,PathBuf,PathBuf,io::BufWriter<File>,Md5,u64)>=None;
