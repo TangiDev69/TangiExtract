@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Apply a narrowly scoped compatibility patch to innospect 0.3.0.
+"""Patch innospect 0.3.0 to tolerate a truncated optional Inno DLL tail.
 
-Inno's EncryptionUsed flag can be present even when the optional ISCcrypt
-payload is omitted. The file records have already been parsed at this point.
-Accept only the precise case where the DLL length field exists but declares
-more bytes than remain and zero payload bytes remain. Any partial payload,
-missing length field, or other malformed metadata still fails closed.
+The setup file table and all preceding metadata have already been parsed
+before this optional decryption-DLL resource is read. In affected installers,
+the resource length can exceed the remaining setup stream. In that case we
+discard only the remaining optional tail; we do not alter file records,
+callbacks, or any offsets already parsed. All earlier parser bounds checks
+remain active.
 """
 from pathlib import Path
-import sys
 
 roots = Path.home() / ".cargo" / "registry" / "src"
 candidates = list(roots.glob("*/innospect-0.3.0/src/installer/setupfiles.rs"))
@@ -30,12 +30,11 @@ new = '''    if version.at_least(4, 2, 2)
         && !version.at_least(6, 4, 0)
         && header.has_option(HeaderOption::EncryptionUsed)
     {
-        // ISCcrypt is an optional setup-time resource. Some otherwise
-        // readable installers set EncryptionUsed but omit or truncate its
-        // payload. This is the final field in this version range: the file
-        // records and preceding setup resources have already been parsed.
-        // Keep the declared length bounded; if it exceeds the remaining
-        // tail, discard only that optional tail and retain the file table.
+        // The decryption DLL is an optional setup-time resource and is the
+        // final field in this version range. Some installers have a length
+        // that extends beyond the remaining setup stream. Preserve the
+        // already-parsed file table and preceding metadata; consume the
+        // optional tail only when its declared length is impossible.
         let mut candidate = reader.clone();
         let declared = candidate.u32_le("decryption DLL")?;
         let remaining = candidate.remaining();
