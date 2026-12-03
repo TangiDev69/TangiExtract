@@ -1,4 +1,5 @@
-use std::{collections::HashSet, ffi::{CStr,c_char}, fs::{self,File}, io, path::{Component,Path}, ptr};
+use std::{collections::{HashMap, HashSet}, ffi::{CStr,c_char}, fs::{self,File}, io, io::{Read,Write}, path::{Component,Path,PathBuf}, ptr};
+use md5::{Digest, Md5};
 use zip::ZipArchive;
 const MAX_INPUT:u64=2*1024*1024*1024;
 const MAX_OUTPUT:u64=2*1024*1024*1024;
@@ -384,120 +385,194 @@ fn inno_destination_relative(raw: &str) -> Result<std::path::PathBuf, String> {
     safe_relative(&mapped, "Inno Setup")
 }
 
-/// Extract an already-recognised Inno Setup installer using its real file-entry table.
-/// Errors from this point mean the input IS Inno; callers must not fall back to
-/// generic stream extraction because that would append thousands of unnamed streams.
-fn extract_inno_opened(
-    installer: &mut inno::Inno<io::BufReader<File>>,
-    output: &Path,
-    progress: Option<extern "C" fn(u64, u64, *mut std::ffi::c_void)>,
-    context: *mut std::ffi::c_void,
-) -> Result<(), String> {
-    let mut files = installer.streaming_files(|entry| {
-        entry.file().destination().is_some_and(|destination| inno_destination_relative(destination).is_ok())
-    });
-    let total = files.len() as u64;
-    if total == 0 {
-        return Err("The Inno Setup header contains no extractable file entries.".into());
-    }
-    fs::create_dir_all(output).map_err(|e| format!("Cannot create output folder: {e}"))?;
-    let mut completed = 0u64;
-    let mut total_written = 0u64;
-    while let Some(item) = files.next() {
-        let (entry, mut reader) = item
-            .map_err(|e| format!("Cannot read Inno Setup file entry: {e}"))?;
-        let Some(destination) = entry.file().destination() else {
-            continue;
-        };
-        let relative = inno_destination_relative(destination)?;
-        if is_gog_galaxy_chunk_path(&relative) {
-            return Err("GOG Galaxy chunked payload detected. TangiExtract can read the Inno Setup container, but it cannot yet reassemble Galaxy's compressed chunks into the original game files. Raw tmp chunks are not a successful game extraction.".into());
-        }
-        let target = output.join(&relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create Inno Setup folder {}: {e}", parent.display()))?;
-        }
-        let part = target.with_file_name(format!(
-            ".tangiextract-{}-{}.part",
-            completed,
-            target.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        let file = File::create(&part)
-            .map_err(|e| format!("Cannot create {}: {e}", part.display()))?;
-        // Buffer writes to avoid thousands of tiny filesystem operations. A
-        // per-file fsync is deliberately avoided: it is extremely expensive on
-        // mobile flash storage and is not needed before publishing this temp file.
-        let mut writer = io::BufWriter::with_capacity(256 * 1024, file);
-        let copied = match io::copy(&mut reader.take(MAX_ENTRY + 1), &mut writer) {
-            Ok(size) => size,
-            Err(error) => {
-                let _ = fs::remove_file(&part);
-                return Err(format!("Cannot extract {} (checksum or data error): {error}", relative.display()));
-            }
-        };
-        if copied > MAX_ENTRY || total_written > MAX_OUTPUT.saturating_sub(copied) {
-            let _ = fs::remove_file(&part);
-            return Err("Expanded Inno Setup data exceeds the configured 2 GB safety limit.".into());
-        }
-        io::Write::flush(&mut writer).map_err(|e| format!("Cannot finish {}: {e}", relative.display()))?;
-        let file = writer.into_inner().map_err(|e| format!("Cannot finish {}: {}", relative.display(), e.into_error()))?;
-        drop(file);
-        total_written = total_written.checked_add(copied)
-            .ok_or("Inno Setup extraction size counter overflow.")?;
-        if let Err(error) = fs::rename(&part, &target) {
-            let _ = fs::remove_file(&part);
-            return Err(format!("Cannot publish {}: {error}", relative.display()));
-        }
-        completed += 1;
-        if let Some(callback) = progress {
-            // Reduce cross-language/UI callback traffic for large installers.
-            if completed % 128 == 0 || completed == total {
-                callback(completed, total, context);
-            }
-        }
-    }
-    if completed == 0 {
-        return Err("The Inno Setup installer contained no files that could be extracted.".into());
-    }
-    Ok(())
+#[derive(Clone, Debug)]
+struct GogPart {
+    index: usize,
+    md5: [u8;16],
+    compressed: u64,
+    expanded: u64,
 }
-
-/// C status contract: 0 = extracted, 1 = recognised Inno extraction failed,
-/// 2 = not Inno (safe to try NSIS or another EXE handler).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tangiextract_inno_extract(
-    input: *const c_char,
-    output: *const c_char,
-    progress: Option<extern "C" fn(u64, u64, *mut std::ffi::c_void)>,
-    context: *mut std::ffi::c_void,
-    error: *mut c_char,
-    cap: usize,
-) -> i32 {
-    if input.is_null() || output.is_null() {
-        write_error(error, cap, "Invalid input or output path.");
-        return 2;
+#[derive(Clone, Debug)]
+struct GogFile {
+    path: PathBuf,
+    md5: [u8;16],
+    count: usize,
+    parts: Vec<GogPart>,
+}
+fn gog_call(code: &str, names: &[&str]) -> Option<Vec<String>> {
+    let open=code.find('(')?;
+    if !names.iter().any(|n| code[..open].trim().eq_ignore_ascii_case(n)) { return None; }
+    let b=code.as_bytes(); let mut i=open+1; let mut out=Vec::new();
+    loop {
+        while i<b.len() && b[i].is_ascii_whitespace(){i+=1;}
+        if i>=b.len() || b[i]==b')' { break; }
+        let mut v=String::new();
+        if b[i]==b'\'' {
+            i+=1; let mut closed=false;
+            while i<b.len(){
+                if b[i]==b'\'' {
+                    if i+1<b.len() && b[i+1]==b'\'' {v.push('\'');i+=2;}
+                    else {i+=1;closed=true;break;}
+                } else {let ch=code[i..].chars().next()?;v.push(ch);i+=ch.len_utf8();}
+            }
+            if !closed{return None;}
+        } else {
+            let begin=i;
+            while i<b.len() && b[i]!=b',' && b[i]!=b')' {i+=1;}
+            v=code[begin..i].trim().to_string();
+        }
+        out.push(v);
+        while i<b.len() && b[i].is_ascii_whitespace(){i+=1;}
+        if i<b.len() && b[i]==b',' {i+=1;continue;}
+        if i<b.len() && b[i]==b')' {break;}
+        return None;
     }
-    let input = unsafe { CStr::from_ptr(input) }.to_string_lossy();
-    let output = unsafe { CStr::from_ptr(output) }.to_string_lossy();
-    let path = Path::new(input.as_ref());
-    let meta = match fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(_cause) => { write_error(error, cap, "Cannot read the selected EXE file."); return 2; }
-    };
-    if meta.len() == 0 { return 2; }
-    let mut installer = match inno::Inno::open(path) {
-        Ok(installer) => installer,
-        Err(_) => return 2,
-    };
-    if meta.len() > MAX_INPUT {
-        write_error(error, cap, "Inno Setup installer exceeds the 2 GB input limit.");
-        return 1;
+    Some(out)
+}
+fn gog_md5(value:&str)->Result<[u8;16],String>{
+    if value.len()!=32 || !value.bytes().all(|b|b.is_ascii_hexdigit()){
+        return Err(format!("Invalid GOG Galaxy MD5 checksum: {value}"));
     }
-    match extract_inno_opened(&mut installer, Path::new(output.as_ref()), progress, context) {
-        Ok(()) => 0,
-        Err(message) => { write_error(error, cap, &message); 1 }
+    let mut out=[0u8;16];
+    for (i,v) in out.iter_mut().enumerate(){
+        *v=u8::from_str_radix(&value[i*2..i*2+2],16)
+            .map_err(|_|format!("Invalid GOG Galaxy MD5 checksum: {value}"))?;
     }
+    Ok(out)
+}
+fn read_gog_metadata(input:&Path, expected:usize)->Result<(Vec<GogFile>,HashMap<usize,(usize,usize)>),String>{
+    let file=File::open(input).map_err(|e|format!("Cannot open Inno installer metadata: {e}"))?;
+    let map=unsafe{memmap2::MmapOptions::new().map(&file)}
+        .map_err(|e|format!("Cannot map Inno installer metadata: {e}"))?;
+    let parsed=innospect::InnoInstaller::from_bytes(&map)
+        .map_err(|e|format!("Cannot parse GOG Galaxy reconstruction metadata: {e}"))?;
+    if parsed.files().len()!=expected{
+        return Err(format!("Inno parsers disagree on the file table ({} vs {}). Refusing unsafe reconstruction.",parsed.files().len(),expected));
+    }
+    let mut groups:Vec<GogFile>=Vec::new(); let mut active:Option<usize>=None;
+    for (index,entry) in parsed.files().iter().enumerate(){
+        let cond=&entry.item.conditions;
+        if let Some(args)=gog_call(&cond.before_install,&["before_install","before_install_dependency"]){
+            if active.is_some(){return Err("GOG Galaxy metadata begins a new file before the previous file's parts finish.".into());}
+            if args.len()<3{return Err("Incomplete GOG Galaxy BeforeInstall metadata.".into());}
+            let path=safe_relative(&args[1],"GOG Galaxy")?;
+            let count:usize=args[2].parse().map_err(|_|format!("Invalid GOG Galaxy part count: {}",args[2]))?;
+            if count==0 || count>MAX_FILES{return Err("Invalid GOG Galaxy part count.".into());}
+            groups.push(GogFile{path,md5:gog_md5(&args[0])?,count,parts:Vec::with_capacity(count.min(4096))});
+            active=Some(groups.len()-1);
+        }
+        if let Some(args)=gog_call(&cond.after_install,&["after_install","after_install_dependency"]){
+            let gi=active.ok_or("GOG Galaxy part has no matching BeforeInstall record.")?;
+            if args.len()<3{return Err("Incomplete GOG Galaxy AfterInstall metadata.".into());}
+            let compressed:u64=args[1].parse().map_err(|_|format!("Invalid compressed GOG part size: {}",args[1]))?;
+            let expanded:u64=args[2].parse().map_err(|_|format!("Invalid expanded GOG part size: {}",args[2]))?;
+            if compressed==0 || expanded>MAX_ENTRY{return Err("GOG Galaxy part exceeds extraction limits.".into());}
+            groups[gi].parts.push(GogPart{index,md5:gog_md5(&args[0])?,compressed,expanded});
+            if groups[gi].parts.len()>groups[gi].count{return Err("GOG Galaxy file has more parts than declared.".into());}
+            if groups[gi].parts.len()==groups[gi].count{active=None;}
+        } else if active.is_some() {
+            return Err("GOG Galaxy parts are not contiguous in the installer file table.".into());
+        }
+    }
+    if active.is_some(){return Err("GOG Galaxy file is missing declared parts.".into());}
+    if groups.is_empty(){return Err("Galaxy chunk paths were found, but no reconstruction callbacks were found.".into());}
+    let mut map=HashMap::new();
+    for (gi,g) in groups.iter().enumerate(){
+        if g.parts.len()!=g.count{return Err(format!("{} declares {} parts but contains {}.",g.path.display(),g.count,g.parts.len()));}
+        for (pi,p) in g.parts.iter().enumerate(){
+            if pi>0 && p.index!=g.parts[pi-1].index+1{return Err("GOG Galaxy parts are not consecutive; refusing to reorder them.".into());}
+            map.insert(p.index,(gi,pi));
+        }
+    }
+    Ok((groups,map))
+}
+/// Extract Inno entries and rebuild GOG Galaxy files from their installer callback metadata.
+fn extract_inno_opened(
+    installer:&mut inno::Inno<io::BufReader<File>>,
+    input:&Path,
+    output:&Path,
+    progress:Option<extern "C" fn(u64,u64,*mut std::ffi::c_void)>,
+    context:*mut std::ffi::c_void,
+)->Result<(),String>{
+    let mut files=installer.streaming_files(|entry|{
+        entry.file().destination().is_some_and(|d|inno_destination_relative(d).is_ok())
+    });
+    let total=files.len() as u64;
+    if total==0{return Err("The Inno Setup header contains no extractable file entries.".into());}
+    let has_galaxy=installer.file_entries().iter().any(|e|{
+        e.destination().is_some_and(|d|inno_destination_relative(d).is_ok_and(|p|is_gog_galaxy_chunk_path(&p)))
+    });
+    let (groups,part_map)=if has_galaxy{read_gog_metadata(input,installer.file_entries().len())?}
+        else{(Vec::new(),HashMap::new())};
+    fs::create_dir_all(output).map_err(|e|format!("Cannot create output folder: {e}"))?;
+    let mut done=0u64; let mut written=0u64;
+    let mut active:Option<(usize,PathBuf,PathBuf,io::BufWriter<File>,Md5,u64)>=None;
+    while let Some(item)=files.next(){
+        let (entry,mut reader)=item.map_err(|e|format!("Cannot read Inno file entry: {e}"))?;
+        let Some(dest)=entry.file().destination() else{continue};
+        let rel=inno_destination_relative(dest)?;
+        if let Some((gi,pi))=part_map.get(&entry.index()).copied(){
+            let group=&groups[gi]; let part=&group.parts[pi];
+            if pi==0{
+                if active.is_some(){return Err("Overlapping GOG Galaxy file reconstruction groups.".into());}
+                let target=output.join(&group.path);
+                if let Some(parent)=target.parent(){fs::create_dir_all(parent).map_err(|e|format!("Cannot create GOG output folder: {e}"))?;}
+                let temp=target.with_file_name(format!(".tangiextract-gog-{gi}.part"));
+                let f=File::create(&temp).map_err(|e|format!("Cannot create GOG output: {e}"))?;
+                active=Some((gi,target,temp,io::BufWriter::with_capacity(256*1024,f),Md5::new(),0));
+            }
+            let Some((active_index,_,_,writer,whole_hash,total_file))=active.as_mut() else{return Err("GOG reconstruction state was lost.".into());};
+            if *active_index!=gi{return Err("GOG parts arrived in an unexpected order.".into());}
+            let mut decoder=flate2::read::ZlibDecoder::new(reader);
+            let mut part_hash=Md5::new(); let mut part_bytes=0u64; let mut buf=[0u8;256*1024];
+            loop{
+                let n=decoder.read(&mut buf).map_err(|e|format!("Cannot decompress GOG part {}: {e}",pi+1))?;
+                if n==0{break;}
+                part_bytes=part_bytes.checked_add(n as u64).ok_or("GOG part size overflow.")?;
+                if part_bytes>part.expanded || *total_file>MAX_ENTRY.saturating_sub(n as u64) || written>MAX_OUTPUT.saturating_sub(n as u64){
+                    return Err("Reconstructed GOG file exceeds extraction limits.".into());
+                }
+                writer.write_all(&buf[..n]).map_err(|e|format!("Cannot write GOG file: {e}"))?;
+                part_hash.update(&buf[..n]); whole_hash.update(&buf[..n]);
+                *total_file+=n as u64; written+=n as u64;
+            }
+            let compressed=decoder.total_in();
+            let mut trailing=Vec::new();
+            decoder.into_inner().read_to_end(&mut trailing).map_err(|e|format!("Cannot finish GOG part: {e}"))?;
+            if !trailing.is_empty() || compressed!=part.compressed{
+                return Err(format!("GOG part {} compressed size mismatch (expected {}, read {}).",pi+1,part.compressed,compressed+trailing.len() as u64));
+            }
+            if part_bytes!=part.expanded{return Err(format!("GOG part {} expanded to {} bytes; expected {}.",pi+1,part_bytes,part.expanded));}
+            let actual:[u8;16]=part_hash.finalize().into();
+            if actual!=part.md5{return Err(format!("GOG part {} failed its MD5 checksum.",pi+1));}
+            if pi+1==group.count{
+                let Some((_,target,temp,mut writer,whole_hash,size))=active.take() else{return Err("GOG output state missing at finalization.".into());};
+                writer.flush().map_err(|e|format!("Cannot flush GOG output: {e}"))?; drop(writer);
+                let actual:[u8;16]=whole_hash.finalize().into();
+                if actual!=group.md5{let _=fs::remove_file(&temp);return Err(format!("Reconstructed GOG file {} failed its MD5 checksum.",group.path.display()));}
+                if size>MAX_ENTRY{let _=fs::remove_file(&temp);return Err("Reconstructed GOG file exceeds per-file size limit.".into());}
+                fs::rename(&temp,&target).map_err(|e|format!("Cannot publish GOG file: {e}"))?;
+            }
+        }else{
+            if is_gog_galaxy_chunk_path(&rel){return Err(format!("Galaxy chunk {} has no reconstruction metadata.",rel.display()));}
+            let target=output.join(&rel);
+            if let Some(parent)=target.parent(){fs::create_dir_all(parent).map_err(|e|format!("Cannot create folder: {e}"))?;}
+            let temp=target.with_file_name(format!(".tangiextract-{done}-{}.part",target.file_name().unwrap_or_default().to_string_lossy()));
+            let f=File::create(&temp).map_err(|e|format!("Cannot create {}: {e}",temp.display()))?;
+            let mut writer=io::BufWriter::with_capacity(256*1024,f);
+            let count=match io::copy(&mut reader.take(MAX_ENTRY+1),&mut writer){Ok(n)=>n,Err(e)=>{let _=fs::remove_file(&temp);return Err(format!("Cannot extract {}: {e}",rel.display()));}};
+            if count>MAX_ENTRY || written>MAX_OUTPUT.saturating_sub(count){let _=fs::remove_file(&temp);return Err("Expanded Inno data exceeds extraction limits.".into());}
+            writer.flush().map_err(|e|format!("Cannot finish {}: {e}",temp.display()))?;
+            let f=writer.into_inner().map_err(|e|format!("Cannot finish {}: {}",temp.display(),e.into_error()))?;drop(f);
+            written=written.checked_add(count).ok_or("Inno extraction size overflow.")?;
+            fs::rename(&temp,&target).map_err(|e|format!("Cannot publish {}: {e}",rel.display()))?;
+        }
+        done+=1;
+        if let Some(cb)=progress{if done%128==0||done==total{cb(done,total,context);}}
+    }
+    if active.is_some(){return Err("Inno extraction ended before all GOG Galaxy files were reconstructed.".into());}
+    if done==0{return Err("The Inno Setup installer contained no extractable files.".into());}
+    Ok(())
 }
 
 /// Extended format engine for archive, disk-image, document and installer
