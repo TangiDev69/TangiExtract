@@ -36,16 +36,25 @@ new = '''    if version.at_least(4, 2, 2)
         // already-parsed file table and preceding metadata; consume the
         // optional tail only when its declared length is impossible.
         let mut candidate = reader.clone();
-        let declared = candidate.u32_le("decryption DLL")?;
-        let remaining = candidate.remaining();
-        let length = usize::try_from(declared)
-            .map_err(|_| Error::Overflow { what: "decryption DLL" })?;
-        if length <= remaining {
-            let start = candidate.pos();
-            candidate.skip(length, "decryption DLL")?;
-            files.decryption_dll = Some(start..candidate.pos());
+        // Some installers truncate the optional final DLL field itself,
+        // leaving fewer than four bytes for its length prefix.
+        let remaining_before_length = candidate.remaining();
+        if remaining_before_length < std::mem::size_of::<u32>() {
+            candidate.skip(remaining_before_length, "decryption DLL")?;
         } else {
-            candidate.skip(remaining, "decryption DLL")?;
+            let declared = candidate.u32_le("decryption DLL")?;
+            let remaining = candidate.remaining();
+            let length = usize::try_from(declared)
+                .map_err(|_| Error::Overflow { what: "decryption DLL" })?;
+            if length <= remaining {
+                let start = candidate.pos();
+                candidate.skip(length, "decryption DLL")?;
+                files.decryption_dll = Some(start..candidate.pos());
+            } else {
+                // The optional resource length is corrupt/truncated. Preserve
+                // the file table and callbacks already parsed above.
+                candidate.skip(remaining, "decryption DLL")?;
+            }
         }
         *reader = candidate;
     }

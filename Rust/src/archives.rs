@@ -1,14 +1,15 @@
 use std::{collections::{HashMap, HashSet}, ffi::{CStr,c_char}, fs::{self,File}, io, io::{BufReader,Read,Write}, path::{Component,Path,PathBuf}, ptr};
 use md5::{Digest, Md5};
 use zip::ZipArchive;
-const MAX_INPUT:u64=2*1024*1024*1024;
-const MAX_OUTPUT:u64=2*1024*1024*1024;
-const MAX_ENTRY:u64=512*1024*1024;
+// Streamed extraction limits: large archives are processed on disk, not loaded wholesale into RAM.
+const MAX_INPUT:u64=4*1024*1024*1024;
+const MAX_OUTPUT:u64=4*1024*1024*1024;
+const MAX_ENTRY:u64=4*1024*1024*1024;
 const MAX_FILES:usize=100_000;
 fn write_error(out:*mut c_char,cap:usize,msg:&str){if out.is_null()||cap==0{return}let b=msg.as_bytes();let n=b.len().min(cap-1);unsafe{ptr::copy_nonoverlapping(b.as_ptr(),out.cast::<u8>(),n);*out.add(n)=0;}}
 pub fn extract_zip(input:&Path,output:&Path)->Result<(),String>{
  let meta=fs::metadata(input).map_err(|e|format!("Cannot read ZIP: {e}"))?;
- if meta.len()==0||meta.len()>MAX_INPUT{return Err("ZIP is empty or exceeds the 1 GB input limit.".into())}
+ if meta.len()==0||meta.len()>MAX_INPUT{return Err("ZIP is empty or exceeds the 4 GB input limit.".into())}
  let file=File::open(input).map_err(|e|format!("Cannot open ZIP: {e}"))?;
  let mut archive=ZipArchive::new(file).map_err(|e|format!("Invalid or unsupported ZIP archive: {e}"))?;
  if archive.len()>MAX_FILES{return Err("ZIP contains too many entries.".into())}
@@ -82,7 +83,7 @@ fn extract_tar_reader<R: Read>(reader: R, output: &Path) -> Result<(), String> {
 
 pub fn extract_tar(input: &Path, output: &Path, compression: i32) -> Result<(), String> {
     let meta = fs::metadata(input).map_err(|e| format!("Cannot read archive: {e}"))?;
-    if meta.len() == 0 || meta.len() > MAX_INPUT { return Err("Archive is empty or exceeds the 1 GB input limit.".into()); }
+    if meta.len() == 0 || meta.len() > MAX_INPUT { return Err("Archive is empty or exceeds the 4 GB input limit.".into()); }
     let file = File::open(input).map_err(|e| format!("Cannot open archive: {e}"))?;
     let reader: Box<dyn Read> = match compression {
         0 => Box::new(file),
@@ -124,7 +125,7 @@ fn sevenz_error(message: String) -> sevenz_rust2::Error {
 pub fn extract_7z(input: &Path, output: &Path) -> Result<(), String> {
     let meta = fs::metadata(input).map_err(|e| format!("Cannot read 7Z: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_INPUT {
-        return Err("7Z archive is empty or exceeds the 1 GB input limit.".into());
+        return Err("7Z archive is empty or exceeds the 4 GB input limit.".into());
     }
     fs::create_dir_all(output).map_err(|e| format!("Cannot create output folder: {e}"))?;
     let root = output.to_path_buf();
@@ -164,7 +165,7 @@ pub fn extract_7z(input: &Path, output: &Path) -> Result<(), String> {
 pub fn extract_cab(input: &Path, output: &Path) -> Result<(), String> {
     let meta = fs::metadata(input).map_err(|e| format!("Cannot read CAB: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_INPUT {
-        return Err("CAB archive is empty or exceeds the 1 GB input limit.".into());
+        return Err("CAB archive is empty or exceeds the 4 GB input limit.".into());
     }
     let file = File::open(input).map_err(|e| format!("Cannot open CAB: {e}"))?;
     let mut cabinet = cab::Cabinet::new(file).map_err(|e| format!("Invalid CAB archive: {e}"))?;
@@ -225,7 +226,7 @@ pub unsafe extern "C" fn tangiextract_cab_extract(input: *const c_char, output: 
 pub fn extract_rar(input: &Path, output: &Path) -> Result<(), String> {
     let meta = fs::metadata(input).map_err(|e| format!("Cannot read RAR: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_INPUT {
-        return Err("RAR archive is empty or exceeds the 1 GB input limit.".into());
+        return Err("RAR archive is empty or exceeds the 4 GB input limit.".into());
     }
     fs::create_dir_all(output).map_err(|e| format!("Cannot create output folder: {e}"))?;
     let mut archive = unrar::Archive::new(input)
@@ -292,7 +293,7 @@ pub unsafe extern "C" fn tangiextract_rar_extract(input: *const c_char, output: 
 pub fn extract_stream(input: &Path, output: &Path, kind: i32) -> Result<(), String> {
     let meta = fs::metadata(input).map_err(|e| format!("Cannot read compressed file: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_INPUT {
-        return Err("Compressed file is empty or exceeds the 1 GB input limit.".into());
+        return Err("Compressed file is empty or exceeds the 4 GB input limit.".into());
     }
     let file = File::open(input).map_err(|e| format!("Cannot open compressed file: {e}"))?;
     let reader: Box<dyn Read> = match kind {
@@ -581,14 +582,14 @@ pub fn extract_extended(input: &Path, output: &Path) -> Result<(), String> {
 
     let meta = fs::metadata(input).map_err(|e| format!("Cannot read input: {e}"))?;
     if meta.len() == 0 || meta.len() > MAX_INPUT {
-        return Err("Input is empty or exceeds the 1 GB input limit.".into());
+        return Err("Input is empty or exceeds the 4 GB input limit.".into());
     }
     let source = BlockCache::new(File::open(input).map_err(|e| format!("Cannot open input: {e}"))?)
         .map_err(|e| format!("Cannot prepare archive reader: {e}"))?;
     let format = detect(&source).ok_or_else(|| "This file type is not recognised by the extended extraction engine.".to_string())?;
 
     let mut limits = Limits::default();
-    limits.max_extracted_bytes = 2 * 1024 * 1024 * 1024;
+    limits.max_extracted_bytes = 4 * 1024 * 1024 * 1024;
     limits.max_buffer_bytes = 128 * 1024 * 1024;
     limits.max_members = 50_000;
     limits.max_recursion = 8;
